@@ -1,16 +1,16 @@
 mod block;
 mod blockchain;
 mod mempool;
-mod node_config;
 mod network;
+mod node_config;
 mod state;
 mod storage;
 mod transaction;
 mod wallet;
 
 use blockchain::Blockchain;
-use node_config::NodeConfig;
 use mempool::Mempool;
+use node_config::NodeConfig;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
@@ -20,21 +20,24 @@ use wallet::Wallet;
 fn load_or_create_wallet(path: &str, label: &str) -> Wallet {
     if Path::new(path).exists() {
         print!("Enter password to unlock {label}'s wallet: ");
-        io::stdout().flush().expect("Could not flush terminal output");
+        io::stdout()
+            .flush()
+            .expect("Could not flush terminal output");
 
         let mut password = String::new();
         io::stdin()
             .read_line(&mut password)
             .expect("Could not read wallet password");
 
-        Wallet::load_encrypted(path, password.trim_end().as_bytes())
-            .unwrap_or_else(|error| {
-                eprintln!("Could not unlock {label}'s wallet: {error}");
-                std::process::exit(1);
-            })
+        Wallet::load_encrypted(path, password.trim_end().as_bytes()).unwrap_or_else(|error| {
+            eprintln!("Could not unlock {label}'s wallet: {error}");
+            std::process::exit(1);
+        })
     } else {
         print!("Create a password for {label}'s wallet: ");
-        io::stdout().flush().expect("Could not flush terminal output");
+        io::stdout()
+            .flush()
+            .expect("Could not flush terminal output");
 
         let mut password = String::new();
         io::stdin()
@@ -70,40 +73,36 @@ fn run_node_server() {
         std::process::exit(1);
     }
 
-    let chain_path = std::env::var("APRAXUS_CHAIN_PATH")
-        .unwrap_or_else(|_| "data/chain-v2.json".to_string());
+    let chain_path =
+        std::env::var("APRAXUS_CHAIN_PATH").unwrap_or_else(|_| "data/chain-v2.json".to_string());
 
-    let chain = Blockchain::load(&chain_path)
-        .unwrap_or_else(|error| {
-            eprintln!("Could not load {chain_path}: {error}");
-            eprintln!("Run the default mode once to initialize the local chain.");
-            std::process::exit(1);
-        });
+    let chain = Blockchain::load(&chain_path).unwrap_or_else(|error| {
+        eprintln!("Could not load {chain_path}: {error}");
+        eprintln!("Run the default mode once to initialize the local chain.");
+        std::process::exit(1);
+    });
 
-    let local_status = network::status_for_chain(&config.chain_id, &chain.chain)
-        .unwrap_or_else(|error| {
-            eprintln!("Could not read local chain status: {error}");
-            std::process::exit(1);
-        });
+    let chain = std::sync::Arc::new(std::sync::RwLock::new(chain));
 
-    let listener = network::bind_listener(config.listen_addr)
-        .unwrap_or_else(|error| {
-            eprintln!("Could not bind node listener: {error}");
-            std::process::exit(1);
-        });
+    let listener = network::bind_listener(config.listen_addr).unwrap_or_else(|error| {
+        eprintln!("Could not bind node listener: {error}");
+        std::process::exit(1);
+    });
 
     println!("Apraxus node listening on {}", config.listen_addr);
     println!("Chain ID: {}", config.chain_id);
     println!("Node ID: {}", config.node_id);
     println!("Maximum peers: {}", config.max_peers);
 
-    let shutdown = std::sync::Arc::new(
-        std::sync::atomic::AtomicBool::new(false),
-    );
+    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    if let Err(error) =
-        network::serve_forever(listener, shutdown, config.max_peers, local_status, chain.chain.clone())
-    {
+    if let Err(error) = network::serve_forever(
+        listener,
+        shutdown,
+        config.max_peers,
+        config.chain_id.clone(),
+        chain,
+    ) {
         eprintln!("Node server stopped: {error}");
         std::process::exit(1);
     }
@@ -112,8 +111,8 @@ fn run_node_server() {
 fn run_sync(address: &str) {
     use std::net::SocketAddr;
 
-    let chain_path = std::env::var("APRAXUS_CHAIN_PATH")
-        .unwrap_or_else(|_| "data/chain-v2.json".to_string());
+    let chain_path =
+        std::env::var("APRAXUS_CHAIN_PATH").unwrap_or_else(|_| "data/chain-v2.json".to_string());
 
     let peer: SocketAddr = address.parse().unwrap_or_else(|error| {
         eprintln!("Invalid peer address: {error}");
@@ -126,8 +125,8 @@ fn run_sync(address: &str) {
     });
 
     let config = NodeConfig::local_development();
-    let local_status = network::status_for_chain(&config.chain_id, &chain.chain)
-        .unwrap_or_else(|error| {
+    let local_status =
+        network::status_for_chain(&config.chain_id, &chain.chain).unwrap_or_else(|error| {
             eprintln!("Could not read local chain status: {error}");
             std::process::exit(1);
         });
@@ -176,11 +175,8 @@ fn run_sync(address: &str) {
     let mut next_height = 0_u64;
 
     while next_height <= remote_status.latest_block {
-        let batch = match network::fetch_blocks(
-            peer,
-            next_height,
-            network::MAX_BLOCK_BATCH as u32,
-        ) {
+        let batch = match network::fetch_blocks(peer, next_height, network::MAX_BLOCK_BATCH as u32)
+        {
             Ok(blocks) => blocks,
             Err(error) => {
                 eprintln!("Block download failed: {error}");
@@ -210,8 +206,10 @@ fn run_sync(address: &str) {
                 eprintln!("Could not save synchronized chain: {error}");
                 std::process::exit(1);
             }
-            println!("Chain synchronized and validated. Latest block: {}",
-                chain.latest_block().index);
+            println!(
+                "Chain synchronized and validated. Latest block: {}",
+                chain.latest_block().index
+            );
         }
         Ok(false) => println!("No longer valid candidate chain to apply."),
         Err(error) => {
@@ -234,8 +232,8 @@ fn main() {
         return;
     }
 
-    let chain_path = std::env::var("APRAXUS_CHAIN_PATH")
-        .unwrap_or_else(|_| "data/chain-v2.json".to_string());
+    let chain_path =
+        std::env::var("APRAXUS_CHAIN_PATH").unwrap_or_else(|_| "data/chain-v2.json".to_string());
 
     let alice_wallet = load_or_create_wallet("data/alice.wallet", "Alice");
     let bob_wallet = load_or_create_wallet("data/bob.wallet", "Bob");
@@ -251,9 +249,7 @@ fn main() {
             println!("Restored saved Apraxus Core Chain v2.");
             chain
         }
-        Err(storage::StorageError::Io(error))
-            if error.kind() == io::ErrorKind::NotFound =>
-        {
+        Err(storage::StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
             println!("Creating a new local prototype chain.");
             Blockchain::with_allocations(allocations).unwrap_or_else(|error| {
                 eprintln!("Could not initialize genesis allocations: {error:?}");

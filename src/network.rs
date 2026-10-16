@@ -22,19 +22,10 @@ pub enum NetworkMessage {
     Status(NodeStatus),
     NewTransaction(Transaction),
     NewBlock(Block),
-    GetBlocks {
-        start_height: u64,
-        limit: u32,
-    },
-    Blocks {
-        blocks: Vec<Block>,
-    },
-    Ping {
-        nonce: u64,
-    },
-    Pong {
-        nonce: u64,
-    },
+    GetBlocks { start_height: u64, limit: u32 },
+    Blocks { blocks: Vec<Block> },
+    Ping { nonce: u64 },
+    Pong { nonce: u64 },
 }
 
 impl NetworkMessage {
@@ -47,24 +38,17 @@ impl NetworkMessage {
             }
             Self::NewTransaction(tx) => tx.is_valid(),
             Self::NewBlock(block) => block.is_valid(),
-            Self::GetBlocks { limit, .. } => {
-                *limit > 0 && (*limit as usize) <= MAX_BLOCK_BATCH
-            }
+            Self::GetBlocks { limit, .. } => *limit > 0 && (*limit as usize) <= MAX_BLOCK_BATCH,
             Self::Blocks { blocks } => blocks.len() <= MAX_BLOCK_BATCH,
             Self::Ping { .. } | Self::Pong { .. } => true,
         }
     }
 }
 
-
-
-pub fn status_for_chain(
-    chain_id: &str,
-    chain: &[Block],
-) -> io::Result<NodeStatus> {
-    let latest = chain.last().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "Blockchain is empty")
-    })?;
+pub fn status_for_chain(chain_id: &str, chain: &[Block]) -> io::Result<NodeStatus> {
+    let latest = chain
+        .last()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Blockchain is empty"))?;
 
     Ok(NodeStatus {
         protocol_version: PROTOCOL_VERSION,
@@ -86,9 +70,8 @@ pub fn blocks_for_request(
         ));
     }
 
-    let start = usize::try_from(start_height).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "Block height is too large")
-    })?;
+    let start = usize::try_from(start_height)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Block height is too large"))?;
 
     if start >= chain.len() {
         return Ok(NetworkMessage::Blocks { blocks: Vec::new() });
@@ -102,10 +85,7 @@ pub fn blocks_for_request(
 
 pub const MAX_MESSAGE_SIZE: usize = 2 * 1024 * 1024;
 
-pub fn write_message<W: Write>(
-    writer: &mut W,
-    message: &NetworkMessage,
-) -> io::Result<()> {
+pub fn write_message<W: Write>(writer: &mut W, message: &NetworkMessage) -> io::Result<()> {
     if !message.validate() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -113,8 +93,8 @@ pub fn write_message<W: Write>(
         ));
     }
 
-    let payload = serde_json::to_vec(message)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let payload =
+        serde_json::to_vec(message).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     if payload.is_empty() || payload.len() > MAX_MESSAGE_SIZE {
         return Err(io::Error::new(
@@ -123,8 +103,8 @@ pub fn write_message<W: Write>(
         ));
     }
 
-    let length = u32::try_from(payload.len())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let length =
+        u32::try_from(payload.len()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     writer.write_all(&length.to_be_bytes())?;
     writer.write_all(&payload)?;
@@ -159,7 +139,6 @@ pub fn read_message<R: Read>(reader: &mut R) -> io::Result<NetworkMessage> {
     Ok(message)
 }
 
-
 pub const PEER_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn exchange_with_peer(
@@ -175,15 +154,13 @@ pub fn exchange_with_peer(
     read_message(&mut stream)
 }
 
-
-pub fn fetch_blocks(
-    address: SocketAddr,
-    start_height: u64,
-    limit: u32,
-) -> io::Result<Vec<Block>> {
+pub fn fetch_blocks(address: SocketAddr, start_height: u64, limit: u32) -> io::Result<Vec<Block>> {
     match exchange_with_peer(
         address,
-        &NetworkMessage::GetBlocks { start_height, limit },
+        &NetworkMessage::GetBlocks {
+            start_height,
+            limit,
+        },
     )? {
         NetworkMessage::Blocks { blocks } => Ok(blocks),
         _ => Err(io::Error::new(
@@ -218,9 +195,10 @@ pub fn handle_peer_connection(
     let response = match request {
         NetworkMessage::Ping { nonce } => NetworkMessage::Pong { nonce },
         NetworkMessage::Status(_) => NetworkMessage::Status(local_status.clone()),
-        NetworkMessage::GetBlocks { start_height, limit } => {
-            blocks_for_request(chain, start_height, limit)?
-        }
+        NetworkMessage::GetBlocks {
+            start_height,
+            limit,
+        } => blocks_for_request(chain, start_height, limit)?,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -232,7 +210,11 @@ pub fn handle_peer_connection(
     write_message(&mut stream, &response)
 }
 
-pub fn serve_one_connection(listener: &TcpListener, local_status: &NodeStatus, chain: &[Block]) -> io::Result<()> {
+pub fn serve_one_connection(
+    listener: &TcpListener,
+    local_status: &NodeStatus,
+    chain: &[Block],
+) -> io::Result<()> {
     match listener.accept() {
         Ok((stream, _peer_address)) => handle_peer_connection(stream, local_status, chain),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
@@ -240,13 +222,12 @@ pub fn serve_one_connection(listener: &TcpListener, local_status: &NodeStatus, c
     }
 }
 
-
 pub fn serve_forever(
     listener: TcpListener,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     max_peers: usize,
-    local_status: NodeStatus,
-    chain: Vec<Block>,
+    chain_id: String,
+    chain: std::sync::Arc<std::sync::RwLock<crate::blockchain::Blockchain>>,
 ) -> io::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -262,11 +243,10 @@ pub fn serve_forever(
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _peer_address)) => {
-                let reserved = active_peers.fetch_update(
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                    |active| (active < max_peers).then_some(active + 1),
-                );
+                let reserved =
+                    active_peers.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
+                        (active < max_peers).then_some(active + 1)
+                    });
 
                 if reserved.is_err() {
                     drop(stream);
@@ -274,11 +254,39 @@ pub fn serve_forever(
                 }
 
                 let peers = std::sync::Arc::clone(&active_peers);
-                let peer_status = local_status.clone();
-                let peer_chain = chain.clone();
+                let peer_chain = std::sync::Arc::clone(&chain);
+                let peer_chain_id = chain_id.clone();
 
                 std::thread::spawn(move || {
-                    if let Err(error) = handle_peer_connection(stream, &peer_status, &peer_chain) {
+                    let result = (|| -> io::Result<()> {
+                        configure_peer_stream(&stream)?;
+                        let mut stream = stream;
+                        let request = read_message(&mut stream)?;
+
+                        let guard = peer_chain
+                            .read()
+                            .map_err(|_| io::Error::other("Blockchain read lock is poisoned"))?;
+                        let status = status_for_chain(&peer_chain_id, &guard.chain)?;
+
+                        let response = match request {
+                            NetworkMessage::Ping { nonce } => NetworkMessage::Pong { nonce },
+                            NetworkMessage::Status(_) => NetworkMessage::Status(status),
+                            NetworkMessage::GetBlocks {
+                                start_height,
+                                limit,
+                            } => blocks_for_request(&guard.chain, start_height, limit)?,
+                            _ => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Unsupported,
+                                    "Message type is not handled by this peer endpoint",
+                                ));
+                            }
+                        };
+
+                        write_message(&mut stream, &response)
+                    })();
+
+                    if let Err(error) = result {
                         eprintln!("Peer connection ended: {error}");
                     }
                     peers.fetch_sub(1, Ordering::AcqRel);
