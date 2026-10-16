@@ -1,86 +1,311 @@
-use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
+mod block;
+mod blockchain;
+mod mempool;
+mod node_config;
+mod network;
+mod state;
+mod storage;
+mod transaction;
+mod wallet;
 
-#[derive(Debug, Clone)]
-struct Transaction {
-    sender: String,
-    recipient: String,
-    amount: u128,
-    nonce: u64,
-}
+use blockchain::Blockchain;
+use node_config::NodeConfig;
+use mempool::Mempool;
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::Path;
+use transaction::Transaction;
+use wallet::Wallet;
 
-#[derive(Debug)]
-struct Block {
-    index: u64,
-    timestamp: u64,
-    transactions: Vec<Transaction>,
-    previous_hash: String,
-    hash: String,
-}
+fn load_or_create_wallet(path: &str, label: &str) -> Wallet {
+    if Path::new(path).exists() {
+        print!("Enter password to unlock {label}'s wallet: ");
+        io::stdout().flush().expect("Could not flush terminal output");
 
-impl Block {
-    fn new(
-        index: u64,
-        transactions: Vec<Transaction>,
-        previous_hash: String,
-    ) -> Self {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("System clock is before UNIX epoch")
-            .as_secs();
+        let mut password = String::new();
+        io::stdin()
+            .read_line(&mut password)
+            .expect("Could not read wallet password");
 
-        let mut block = Self {
-            index,
-            timestamp,
-            transactions,
-            previous_hash,
-            hash: String::new(),
-        };
+        Wallet::load_encrypted(path, password.trim_end().as_bytes())
+            .unwrap_or_else(|error| {
+                eprintln!("Could not unlock {label}'s wallet: {error}");
+                std::process::exit(1);
+            })
+    } else {
+        print!("Create a password for {label}'s wallet: ");
+        io::stdout().flush().expect("Could not flush terminal output");
 
-        block.hash = block.calculate_hash();
-        block
-    }
+        let mut password = String::new();
+        io::stdin()
+            .read_line(&mut password)
+            .expect("Could not read wallet password");
 
-    fn calculate_hash(&self) -> String {
-        let mut hasher = Sha256::new();
-
-        hasher.update(self.index.to_be_bytes());
-        hasher.update(self.timestamp.to_be_bytes());
-
-        hasher.update((self.previous_hash.len() as u64).to_be_bytes());
-        hasher.update(self.previous_hash.as_bytes());
-
-        hasher.update((self.transactions.len() as u64).to_be_bytes());
-
-        for tx in &self.transactions {
-            hasher.update((tx.sender.len() as u64).to_be_bytes());
-            hasher.update(tx.sender.as_bytes());
-
-            hasher.update((tx.recipient.len() as u64).to_be_bytes());
-            hasher.update(tx.recipient.as_bytes());
-
-            hasher.update(tx.amount.to_be_bytes());
-            hasher.update(tx.nonce.to_be_bytes());
+        if password.trim().is_empty() {
+            eprintln!("Wallet password cannot be empty.");
+            std::process::exit(1);
         }
 
-        let digest = hasher.finalize();
+        let wallet = Wallet::generate().unwrap_or_else(|error| {
+            eprintln!("Could not generate {label}'s wallet: {error}");
+            std::process::exit(1);
+        });
 
-        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+        wallet
+            .save_encrypted(path, password.trim_end().as_bytes())
+            .unwrap_or_else(|error| {
+                eprintln!("Could not save {label}'s encrypted wallet: {error}");
+                std::process::exit(1);
+            });
+
+        wallet
+    }
+}
+
+fn run_node_server() {
+    let config = NodeConfig::local_development();
+
+    if let Err(error) = config.validate() {
+        eprintln!("Invalid node configuration: {error:?}");
+        std::process::exit(1);
     }
 
-    fn is_valid(&self) -> bool {
-        self.hash == self.calculate_hash()
+    let chain_path = std::env::var("APRAXUS_CHAIN_PATH")
+        .unwrap_or_else(|_| "data/chain-v2.json".to_string());
+
+    let chain = Blockchain::load(&chain_path)
+        .unwrap_or_else(|error| {
+            eprintln!("Could not load {chain_path}: {error}");
+            eprintln!("Run the default mode once to initialize the local chain.");
+            std::process::exit(1);
+        });
+
+    let local_status = network::status_for_chain(&config.chain_id, &chain.chain)
+        .unwrap_or_else(|error| {
+            eprintln!("Could not read local chain status: {error}");
+            std::process::exit(1);
+        });
+
+    let listener = network::bind_listener(config.listen_addr)
+        .unwrap_or_else(|error| {
+            eprintln!("Could not bind node listener: {error}");
+            std::process::exit(1);
+        });
+
+    println!("Apraxus node listening on {}", config.listen_addr);
+    println!("Chain ID: {}", config.chain_id);
+    println!("Node ID: {}", config.node_id);
+    println!("Maximum peers: {}", config.max_peers);
+
+    let shutdown = std::sync::Arc::new(
+        std::sync::atomic::AtomicBool::new(false),
+    );
+
+    if let Err(error) =
+        network::serve_forever(listener, shutdown, config.max_peers, local_status, chain.chain.clone())
+    {
+        eprintln!("Node server stopped: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run_sync(address: &str) {
+    use std::net::SocketAddr;
+
+    let chain_path = std::env::var("APRAXUS_CHAIN_PATH")
+        .unwrap_or_else(|_| "data/chain-v2.json".to_string());
+
+    let peer: SocketAddr = address.parse().unwrap_or_else(|error| {
+        eprintln!("Invalid peer address: {error}");
+        std::process::exit(1);
+    });
+
+    let mut chain = Blockchain::load(&chain_path).unwrap_or_else(|error| {
+        eprintln!("Could not load local chain: {error}");
+        std::process::exit(1);
+    });
+
+    let config = NodeConfig::local_development();
+    let local_status = network::status_for_chain(&config.chain_id, &chain.chain)
+        .unwrap_or_else(|error| {
+            eprintln!("Could not read local chain status: {error}");
+            std::process::exit(1);
+        });
+
+    let remote_status = match network::exchange_with_peer(
+        peer,
+        &network::NetworkMessage::Status(local_status.clone()),
+    ) {
+        Ok(network::NetworkMessage::Status(status)) => status,
+        Ok(_) => {
+            eprintln!("Peer returned an unexpected status response.");
+            std::process::exit(1);
+        }
+        Err(error) => {
+            eprintln!("Could not contact peer: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    if remote_status.chain_id != local_status.chain_id {
+        eprintln!("Sync rejected: chain IDs do not match.");
+        std::process::exit(1);
+    }
+
+    let remote_genesis = match network::fetch_blocks(peer, 0, 1) {
+        Ok(blocks) => blocks.into_iter().next(),
+        Err(error) => {
+            eprintln!("Could not fetch peer genesis block: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    if remote_genesis.as_ref().map(|block| block.hash.as_str())
+        != chain.chain.first().map(|block| block.hash.as_str())
+    {
+        eprintln!("Sync rejected: genesis blocks do not match.");
+        std::process::exit(1);
+    }
+
+    if remote_status.latest_block <= local_status.latest_block {
+        println!("Local chain is already as high as or higher than the peer.");
+        return;
+    }
+
+    let mut downloaded = Vec::new();
+    let mut next_height = 0_u64;
+
+    while next_height <= remote_status.latest_block {
+        let batch = match network::fetch_blocks(
+            peer,
+            next_height,
+            network::MAX_BLOCK_BATCH as u32,
+        ) {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                eprintln!("Block download failed: {error}");
+                std::process::exit(1);
+            }
+        };
+
+        if batch.is_empty() {
+            eprintln!("Peer returned an incomplete chain.");
+            std::process::exit(1);
+        }
+
+        next_height += batch.len() as u64;
+        downloaded.extend(batch);
+    }
+
+    if downloaded.last().map(|block| block.hash.as_str())
+        != Some(remote_status.latest_hash.as_str())
+    {
+        eprintln!("Sync rejected: downloaded tip does not match peer status.");
+        std::process::exit(1);
+    }
+
+    match chain.replace_chain(downloaded) {
+        Ok(true) => {
+            if let Err(error) = chain.save(&chain_path) {
+                eprintln!("Could not save synchronized chain: {error}");
+                std::process::exit(1);
+            }
+            println!("Chain synchronized and validated. Latest block: {}",
+                chain.latest_block().index);
+        }
+        Ok(false) => println!("No longer valid candidate chain to apply."),
+        Err(error) => {
+            eprintln!("Remote chain rejected: {error:?}");
+            std::process::exit(1);
+        }
     }
 }
 
 fn main() {
-    let genesis = Block::new(0, Vec::new(), String::from("GENESIS"));
+    let args: Vec<String> = std::env::args().collect();
 
-    println!("=== Apraxus Chain: Local Prototype ===");
-    println!("Block index: {}", genesis.index);
-    println!("Timestamp: {}", genesis.timestamp);
-    println!("Transactions: {}", genesis.transactions.len());
-    println!("Previous hash: {}", genesis.previous_hash);
-    println!("Block hash: {}", genesis.hash);
-    println!("Hash validation: {}", genesis.is_valid());
+    if args.len() == 3 && args[1] == "--sync" {
+        run_sync(&args[2]);
+        return;
+    }
+
+    if args.iter().any(|arg| arg == "--node") {
+        run_node_server();
+        return;
+    }
+
+    let chain_path = std::env::var("APRAXUS_CHAIN_PATH")
+        .unwrap_or_else(|_| "data/chain-v2.json".to_string());
+
+    let alice_wallet = load_or_create_wallet("data/alice.wallet", "Alice");
+    let bob_wallet = load_or_create_wallet("data/bob.wallet", "Bob");
+
+    let alice_address = alice_wallet.address();
+    let bob_address = bob_wallet.address();
+
+    let mut allocations = BTreeMap::new();
+    allocations.insert(alice_address.clone(), 1_000);
+
+    let mut chain = match Blockchain::load(&chain_path) {
+        Ok(chain) => {
+            println!("Restored saved Apraxus Core Chain v2.");
+            chain
+        }
+        Err(storage::StorageError::Io(error))
+            if error.kind() == io::ErrorKind::NotFound =>
+        {
+            println!("Creating a new local prototype chain.");
+            Blockchain::with_allocations(allocations).unwrap_or_else(|error| {
+                eprintln!("Could not initialize genesis allocations: {error:?}");
+                std::process::exit(1);
+            })
+        }
+        Err(error) => {
+            eprintln!("Could not load blockchain v2: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    println!("\n=== Apraxus Core Chain ===");
+    println!("Alice address: {alice_address}");
+    println!("Bob address:   {bob_address}");
+
+    let mut mempool = Mempool::default();
+
+    if chain.chain.len() == 1
+        && chain.balance_of(&alice_address) == 1_000
+        && chain.balance_of(&bob_address) == 0
+    {
+        let mut tx = Transaction::new(
+            alice_address.clone(),
+            bob_address.clone(),
+            100,
+            chain.nonce_of(&alice_address),
+        );
+
+        tx.sign(alice_wallet.signing_key());
+
+        if let Err(error) = mempool.submit(tx) {
+            eprintln!("Transaction rejected by mempool: {error:?}");
+            std::process::exit(1);
+        }
+
+        if let Err(error) = chain.produce_block_from_mempool(&mut mempool, 1_000) {
+            eprintln!("Block production failed: {error:?}");
+            std::process::exit(1);
+        }
+    }
+
+    println!("Block count: {}", chain.chain.len());
+    println!("Alice balance: {}", chain.balance_of(&alice_address));
+    println!("Bob balance: {}", chain.balance_of(&bob_address));
+    println!("Alice next nonce: {}", chain.nonce_of(&alice_address));
+    println!("Chain valid: {}", chain.is_valid());
+
+    if let Err(error) = chain.save(&chain_path) {
+        eprintln!("Could not save blockchain: {error}");
+        std::process::exit(1);
+    }
+
+    println!("Blockchain saved to {chain_path}");
 }
