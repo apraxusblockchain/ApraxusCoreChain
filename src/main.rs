@@ -65,6 +65,90 @@ fn load_or_create_wallet(path: &str, label: &str) -> Wallet {
     }
 }
 
+fn start_peer_sync(
+    peers: Vec<std::net::SocketAddr>,
+    chain_id: String,
+    chain_path: String,
+    chain: std::sync::Arc<std::sync::RwLock<Blockchain>>,
+) {
+    std::thread::spawn(move || {
+        loop {
+            for peer in &peers {
+                let status = match network::exchange_with_peer(
+                    *peer,
+                    &network::NetworkMessage::Status(match chain.read() {
+                        Ok(guard) => match network::status_for_chain(&chain_id, &guard.chain) {
+                            Ok(status) => status,
+                            Err(_) => continue,
+                        },
+                        Err(_) => continue,
+                    }),
+                ) {
+                    Ok(network::NetworkMessage::Status(status)) if status.chain_id == chain_id => {
+                        status
+                    }
+                    Ok(network::NetworkMessage::Status(status)) => {
+                        eprintln!("Seed peer {peer} returned unexpected chain ID: {}", status.chain_id);
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!("Seed peer {peer} status request failed: {error}");
+                        continue;
+                    }
+                    _ => {
+                        eprintln!("Seed peer {peer} returned an unexpected status response");
+                        continue;
+                    }
+                };
+
+                let local_height = match chain.read() {
+                    Ok(guard) => guard.latest_block().index,
+                    Err(_) => continue,
+                };
+                if status.latest_block <= local_height {
+                    continue;
+                }
+
+                let mut downloaded = Vec::new();
+                let mut height = 0_u64;
+                let mut failed = false;
+                while height <= status.latest_block {
+                    match network::fetch_blocks(*peer, height, network::MAX_BLOCK_BATCH as u32) {
+                        Ok(batch) if !batch.is_empty() => {
+                            height += batch.len() as u64;
+                            downloaded.extend(batch);
+                        }
+                        _ => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if failed
+                    || downloaded.last().map(|block| block.hash.as_str())
+                        != Some(status.latest_hash.as_str())
+                {
+                    continue;
+                }
+
+                if let Ok(mut guard) = chain.write() {
+                    if guard.replace_chain(downloaded).unwrap_or(false) {
+                        if let Err(error) = guard.save(&chain_path) {
+                            eprintln!("Could not persist synchronized chain: {error}");
+                        } else {
+                            println!(
+                                "Synced chain from {peer}; height {}",
+                                guard.latest_block().index
+                            );
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        }
+    });
+}
+
 fn run_node_server() {
     let config = NodeConfig::local_development();
 
@@ -93,6 +177,16 @@ fn run_node_server() {
     println!("Chain ID: {}", config.chain_id);
     println!("Node ID: {}", config.node_id);
     println!("Maximum peers: {}", config.max_peers);
+
+    if !config.seed_peers.is_empty() {
+        println!("Configured seed peers: {}", config.seed_peers.len());
+        start_peer_sync(
+            config.seed_peers.clone(),
+            config.chain_id.clone(),
+            chain_path.clone(),
+            std::sync::Arc::clone(&chain),
+        );
+    }
 
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 

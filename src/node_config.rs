@@ -64,7 +64,18 @@ impl NodeConfig {
                 .unwrap_or_else(|_| "apraxus-node-local".to_string()),
             listen_addr,
             max_peers: DEFAULT_MAX_PEERS,
-            seed_peers: Vec::new(),
+            seed_peers: std::env::var("APRAXUS_SEED_PEERS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|peer| {
+                    let peer = peer.trim();
+                    if peer.is_empty() {
+                        None
+                    } else {
+                        peer.parse().ok()
+                    }
+                })
+                .collect(),
         }
     }
 }
