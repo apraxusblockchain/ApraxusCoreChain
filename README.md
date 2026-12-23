@@ -232,29 +232,8 @@ APXS is the intended native digital asset of the Apraxus ecosystem.
 
 The asset is designed to provide the economic foundation for network participation and future ecosystem functionality.
 
-## Intended Token Parameters
 
-| Parameter | Intended Specification |
-|---|---|
-| Token | APXS |
-| Maximum Supply Target | 1,000,000,000 |
-| Decimal Precision | 12 |
-| Founder Allocation | 100,000,000 APXS |
-| Remaining Reserve | 900,000,000 APXS |
-
-These represent intended Mainnet tokenomics and must not be interpreted as proof of already-enforced on-chain supply restrictions.
-
-## 12.1 Founder Allocation
-
-The intended founder allocation is 100,000,000 APXS.
-
-## 12.2 Ecosystem Reserve
-
-The remaining 900,000,000 APXS is reserved for future ecosystem, community, treasury, and other allocations.
-
-The final allocation breakdown, vesting arrangements, and distribution conditions require separate finalization before Mainnet genesis.
-
-## 12.3 Supply Enforcement
+## 12 Supply Enforcement
 
 The intended maximum supply must be enforced through protocol-level issuance controls and genesis configuration.
 
